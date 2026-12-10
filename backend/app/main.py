@@ -103,6 +103,18 @@ def initialize() -> None:
         CREATE TABLE IF NOT EXISTS lab_reports(id TEXT PRIMARY KEY, lot_id TEXT NOT NULL REFERENCES lots(id), report_type TEXT NOT NULL, status TEXT NOT NULL, filename TEXT, sha256 TEXT, reviewed_by TEXT REFERENCES users(id), created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY, lot_id TEXT NOT NULL REFERENCES lots(id), quantity INTEGER NOT NULL, authorized_by TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, user_id TEXT, event TEXT NOT NULL, entity_id TEXT, details TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS line_pieces(
+          product_id TEXT PRIMARY KEY REFERENCES products(id),
+          piece_code TEXT NOT NULL UNIQUE,
+          started_by TEXT NOT NULL REFERENCES users(id),
+          tagged_at TEXT,
+          tagged_by TEXT REFERENCES users(id),
+          sorted_at TEXT,
+          sorted_by TEXT REFERENCES users(id),
+          destination TEXT CHECK(destination IN ('ACCEPTED','GRADE','HOLD','REJECT')),
+          decision_id TEXT REFERENCES decisions(id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ix_one_open_line_piece ON line_pieces((1)) WHERE sorted_at IS NULL;
         """)
         inspection_cols = {r["name"] for r in con.execute("PRAGMA table_info(inspections)")}
         if "request_key" not in inspection_cols:
@@ -249,6 +261,19 @@ class ProductInput(BaseModel):
     code: str = Field(min_length=1, max_length=80)
 
 
+class LineIntakeInput(BaseModel):
+    lot_id: str = Field(min_length=1, max_length=80)
+
+
+class LineTagInput(BaseModel):
+    tag: str = Field(min_length=1, max_length=80)
+
+
+class LineSortInput(LineTagInput):
+    decision_id: str = Field(min_length=1, max_length=80)
+    destination: str = Field(min_length=1, max_length=20)
+
+
 class DecisionInput(BaseModel):
     outcome: str
     grade: str | None = Field(default=None, max_length=40)
@@ -386,7 +411,10 @@ def engine_capabilities(user: User):
 @app.get("/api/v1/lots")
 def list_lots(user: User):
     with closing(connect()) as con:
-        rows = con.execute("SELECT * FROM lots ORDER BY created_at DESC").fetchall()
+        rows = con.execute("""
+            SELECT l.*, EXISTS(SELECT 1 FROM dispatches d WHERE d.lot_id=l.id) AS dispatched
+            FROM lots l ORDER BY l.created_at DESC
+        """).fetchall()
         out = []
         for row in rows:
             lot = dict(row)
@@ -447,6 +475,7 @@ def create_lot(body: LotInput, user: User):
 def add_product(lot_id: str, body: ProductInput, user: User):
     product_id = str(uuid.uuid4())
     with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
         lot = con.execute("SELECT * FROM lots WHERE id=?", (lot_id,)).fetchone()
         if not lot:
             raise HTTPException(404, "Lot not found")
@@ -462,16 +491,150 @@ def add_product(lot_id: str, body: ProductInput, user: User):
     return {"id": product_id, "lot_id": lot_id, "code": body.code}
 
 
+LINE_DESTINATIONS = {"PASS": "ACCEPTED", "GRADE": "GRADE", "HOLD": "HOLD", "REJECT": "REJECT"}
+ACTIVE_INSPECTION_STATES = {"pending", "capturing", "analyzing"}
+
+
+def line_piece(con: sqlite3.Connection, product_id: str) -> dict:
+    row = con.execute("""
+        SELECT line.*, p.created_at, p.lot_id, l.code AS lot_code, l.product_type
+        FROM line_pieces line
+        JOIN products p ON p.id=line.product_id JOIN lots l ON l.id=p.lot_id
+        WHERE line.product_id=?
+    """, (product_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Line piece not found")
+    piece = dict(row)
+    attempts = con.execute("""
+        SELECT id,state,recommendation,created_at FROM inspections
+        WHERE product_id=? ORDER BY created_at DESC,rowid DESC
+    """, (product_id,)).fetchall()
+    piece["attempts"] = [dict(attempt) for attempt in attempts]
+    piece["inspection"] = dict(attempts[0]) if attempts else None
+    decision = None
+    if attempts:
+        decision = con.execute("""
+            SELECT id,outcome,grade,notes,created_at FROM decisions
+            WHERE inspection_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1
+        """, (attempts[0]["id"],)).fetchone()
+    piece["decision"] = dict(decision) if decision else None
+    piece["suggested_destination"] = LINE_DESTINATIONS[decision["outcome"]] if decision else None
+    return piece
+
+
+@app.get("/api/v1/line/active")
+def get_active_piece(user: User):
+    with closing(connect()) as con:
+        row = con.execute("SELECT product_id FROM line_pieces WHERE sorted_at IS NULL").fetchone()
+        return line_piece(con, row["product_id"]) if row else None
+
+
+@app.get("/api/v1/line/pieces")
+def get_line_pieces(user: User, q: str = "", limit: int = 30):
+    query = q.strip().upper()[:80]
+    with closing(connect()) as con:
+        rows = con.execute("""
+            SELECT line.product_id FROM line_pieces line
+            JOIN products p ON p.id=line.product_id JOIN lots l ON l.id=p.lot_id
+            WHERE instr(line.piece_code, ?) > 0 OR instr(upper(l.code), ?) > 0
+            ORDER BY p.created_at DESC LIMIT ?
+        """, (query, query, max(1, min(limit, 100)))).fetchall()
+        return [line_piece(con, row["product_id"]) for row in rows]
+
+
+@app.post("/api/v1/line/pieces", status_code=201)
+def start_line_piece(body: LineIntakeInput, user: User):
+    with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT 1 FROM line_pieces WHERE sorted_at IS NULL").fetchone():
+            raise HTTPException(409, "Finish the active piece before starting another")
+        lot = con.execute("SELECT * FROM lots WHERE id=?", (body.lot_id,)).fetchone()
+        if not lot:
+            raise HTTPException(404, "Lot not found")
+        if lot["is_mock"] or con.execute("SELECT 1 FROM dispatches WHERE lot_id=?", (body.lot_id,)).fetchone():
+            raise HTTPException(409, "This lot is closed to line intake")
+        if lot["product_type"] not in {"Leather", "Footwear", "Auto component"}:
+            raise HTTPException(409, "This lot does not have a supported line profile")
+        count = con.execute("SELECT count(*) FROM products WHERE lot_id=?", (body.lot_id,)).fetchone()[0]
+        if count >= lot["expected_quantity"]:
+            raise HTTPException(409, "This lot has reached its planned piece count")
+        product_id = str(uuid.uuid4())
+        code = f"LS-{uuid.UUID(product_id).hex[:12].upper()}"
+        con.execute("INSERT INTO products VALUES(?,?,?,?)", (product_id, body.lot_id, code, now()))
+        con.execute("INSERT INTO line_pieces(product_id,piece_code,started_by) VALUES(?,?,?)", (product_id, code, user["id"]))
+        audit(con, user["id"], "line.piece_started", product_id, {"piece_code": code, "lot_id": body.lot_id})
+        con.commit()
+        return line_piece(con, product_id)
+
+
+@app.get("/api/v1/line/pieces/{product_id}")
+def get_line_piece(product_id: str, user: User):
+    with closing(connect()) as con:
+        return line_piece(con, product_id)
+
+
+def check_line_tag(piece: dict, tag: str) -> None:
+    if tag.strip().upper() != piece["piece_code"]:
+        raise HTTPException(409, "Tag mismatch. Scan the physical tag on the piece shown on screen.")
+
+
+def ensure_unsorted_inspection(con: sqlite3.Connection, inspection_id: str) -> None:
+    if con.execute("""
+        SELECT 1 FROM line_pieces line JOIN inspections i ON i.product_id=line.product_id
+        WHERE i.id=? AND line.sorted_at IS NOT NULL
+    """, (inspection_id,)).fetchone():
+        raise HTTPException(409, "This piece has been sorted. Its inspection record is closed.")
+
+
+@app.post("/api/v1/line/pieces/{product_id}/tag")
+def tag_line_piece(product_id: str, body: LineTagInput, user: User):
+    with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        piece = line_piece(con, product_id)
+        check_line_tag(piece, body.tag)
+        if not piece["tagged_at"]:
+            con.execute("UPDATE line_pieces SET tagged_at=?,tagged_by=? WHERE product_id=?", (now(), user["id"], product_id))
+            audit(con, user["id"], "line.tag_verified", product_id, {"piece_code": piece["piece_code"]})
+            con.commit()
+        return line_piece(con, product_id)
+
+
+@app.post("/api/v1/line/pieces/{product_id}/sort")
+def sort_line_piece(product_id: str, body: LineSortInput, user: User):
+    with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        piece = line_piece(con, product_id)
+        check_line_tag(piece, body.tag)
+        decision = piece["decision"]
+        if not decision or decision["id"] != body.decision_id or piece["suggested_destination"] != body.destination:
+            raise HTTPException(409, "The current decision or tray has changed. Reopen the piece before sorting.")
+        if piece["sorted_at"]:
+            return piece
+        if not piece["tagged_at"] or not con.execute(
+            "SELECT 1 FROM captures WHERE inspection_id=?", (piece["inspection"]["id"],)
+        ).fetchone():
+            raise HTTPException(409, "A verified tag and an inspection photo are required before sorting")
+        con.execute("""
+            UPDATE line_pieces SET sorted_at=?,sorted_by=?,destination=?,decision_id=? WHERE product_id=?
+        """, (now(), user["id"], body.destination, body.decision_id, product_id))
+        audit(con, user["id"], "line.sort_confirmed", product_id, {
+            "piece_code": piece["piece_code"], "destination": body.destination,
+            "decision_id": body.decision_id, "inspection_id": piece["inspection"]["id"],
+        })
+        con.commit()
+        return line_piece(con, product_id)
+
+
 @app.get("/api/v1/lots/{lot_id}/products")
 def list_products(lot_id: str, user: User):
     with closing(connect()) as con:
         if not con.execute("SELECT 1 FROM lots WHERE id=?", (lot_id,)).fetchone():
             raise HTTPException(404, "Lot not found")
         rows = con.execute("""
-            SELECT p.id,p.lot_id,p.code,p.created_at,
+            SELECT p.id,p.lot_id,p.code,p.created_at,lp.destination AS line_destination,lp.piece_code AS line_code,
               (SELECT json_object('id',i.id,'state',i.state,'recommendation',i.recommendation,'created_at',i.created_at)
                  FROM inspections i WHERE i.product_id=p.id ORDER BY i.created_at DESC,i.rowid DESC LIMIT 1) inspection_json
-            FROM products p WHERE p.lot_id=? ORDER BY p.created_at
+            FROM products p LEFT JOIN line_pieces lp ON lp.product_id=p.id WHERE p.lot_id=? ORDER BY p.created_at
         """, (lot_id,)).fetchall()
         items = []
         for row in rows:
@@ -532,6 +695,21 @@ def inspect_product(
             if previous["image_sha256"] != digest or previous["product_id"] != product_id or previous["lighting_mode"] != lighting_mode or prior_metadata.get("profile") != industry_profile:
                 raise HTTPException(409, "This idempotency key was already used with a different product, image or capture setting")
             return get_inspection(previous["id"], user)
+        line = con.execute("SELECT tagged_at,sorted_at FROM line_pieces WHERE product_id=?", (product_id,)).fetchone()
+        if line:
+            latest = con.execute("""
+                SELECT state FROM inspections WHERE product_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1
+            """, (product_id,)).fetchone()
+            error = None
+            if line["sorted_at"]:
+                error = "This piece has already been sorted"
+            elif not line["tagged_at"]:
+                error = "Verify the physical piece tag before submitting a photo"
+            elif latest and latest["state"] in ACTIVE_INSPECTION_STATES:
+                error = "This piece already has an inspection in progress"
+            if error:
+                image_path.unlink(missing_ok=True)
+                raise HTTPException(409, error)
         con.execute("INSERT INTO inspections(id,product_id,state,recommendation,execution_mode,ai_result,image_name,image_sha256,created_at,updated_at,request_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (inspection_id, product_id, "pending", None, mode, json.dumps({"lifecycle": "submitting"}), filename, digest, created_at, created_at, request_key))
         con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), inspection_id, 1, filename, digest, lighting_mode, "operator_upload", None, json.dumps({"profile": industry_profile, "width": width_px, "height": height_px, "content_type": image.content_type}), created_at))
         audit(con, user["id"], "inspection.submission_started", inspection_id, {"request_key": request_key, "sha256": digest})
@@ -576,9 +754,11 @@ def add_evidence(
     capture_id = str(uuid.uuid4())
     filename = f"{capture_id}.{'jpg' if image_format == 'JPEG' else 'png'}"
     with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
         inspection = con.execute("SELECT * FROM inspections WHERE id=?", (inspection_id,)).fetchone()
         if not inspection:
             raise HTTPException(404, "Inspection not found")
+        ensure_unsorted_inspection(con, inspection_id)
         seq = con.execute("SELECT coalesce(max(sequence),0)+1 n FROM captures WHERE inspection_id=?", (inspection_id,)).fetchone()["n"]
         if seq > 20:
             raise HTTPException(409, "An inspection can store up to 20 captures")
@@ -596,8 +776,10 @@ def get_inspection(inspection_id: str, user: User):
         row = con.execute("SELECT i.*,p.code product_code,p.lot_id FROM inspections i JOIN products p ON p.id=i.product_id WHERE i.id=?", (inspection_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Inspection not found")
-        decision = con.execute("SELECT d.outcome,d.grade,d.notes,d.created_at,u.username FROM decisions d JOIN users u ON u.id=d.user_id WHERE d.inspection_id=? ORDER BY d.created_at DESC LIMIT 1", (inspection_id,)).fetchone()
+        decision = con.execute("SELECT d.id,d.outcome,d.grade,d.notes,d.created_at,u.username FROM decisions d JOIN users u ON u.id=d.user_id WHERE d.inspection_id=? ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1", (inspection_id,)).fetchone()
         out = dict(row)
+        line = con.execute("SELECT sorted_at,destination FROM line_pieces WHERE product_id=?", (row["product_id"],)).fetchone()
+        out["line"] = dict(line) if line else None
         out["ai_result"] = json.loads(out["ai_result"] or "null")
         out["engine_evidence"] = json.loads(out["engine_evidence_json"] or "null")
         out["decision"] = dict(decision) if decision else None
@@ -613,7 +795,7 @@ def get_inspection(inspection_id: str, user: User):
 @app.post("/api/v1/inspections/{inspection_id}/refresh")
 def refresh_inspection(inspection_id: str, user: User):
     current=get_inspection(inspection_id,user)
-    if current["state"] not in {"pending","capturing","analyzing"}:
+    if (current["line"] or {}).get("sorted_at") or current["state"] not in ACTIVE_INSPECTION_STATES:
         return {"state":current["state"],"pollable":False,"inspection":current}
     upstream_id=(current["ai_result"] or {}).get("inspection_id") if isinstance(current["ai_result"],dict) else None
     if not upstream_id:
@@ -634,6 +816,12 @@ def refresh_inspection(inspection_id: str, user: User):
             try:evidence=client.evidence_metadata(upstream_id)
             except (httpx.HTTPError,ValueError) as exc:evidence={"unavailable":str(exc),"note":"No image bytes were transferred."}
         with closing(connect()) as con:
+            con.execute("BEGIN IMMEDIATE")
+            ensure_unsorted_inspection(con, inspection_id)
+            saved = con.execute("SELECT updated_at FROM inspections WHERE id=?", (inspection_id,)).fetchone()
+            if saved["updated_at"] != row["updated_at"]:
+                latest = get_inspection(inspection_id, user)
+                return {"state": latest["state"], "pollable": latest["state"] in ACTIVE_INSPECTION_STATES, "inspection": latest}
             con.execute("UPDATE inspections SET state=?,ai_result=?,engine_evidence_json=?,updated_at=? WHERE id=?",(result["status"],json.dumps(result),json.dumps(evidence) if evidence is not None else None,now(),inspection_id))
             con.execute("INSERT INTO inspection_events VALUES(?,?,?,?,?)",(str(uuid.uuid4()),inspection_id,"engine_status_update",json.dumps(result),now()))
             if result["status"]=="completed":save_ai_defects(con,inspection_id,result)
@@ -673,8 +861,10 @@ def capture_image(capture_id: str, user: User):
 @app.get("/api/v1/inspections/{inspection_id}/history")
 def inspection_history(inspection_id: str, user: User):
     with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
         if not con.execute("SELECT 1 FROM inspections WHERE id=?", (inspection_id,)).fetchone():
             raise HTTPException(404, "Inspection not found")
+        ensure_unsorted_inspection(con, inspection_id)
         return [dict(r) for r in con.execute("SELECT id,state,recommendation,execution_mode,created_at,updated_at FROM inspections WHERE product_id=(SELECT product_id FROM inspections WHERE id=?) ORDER BY created_at DESC,rowid DESC", (inspection_id,))]
 
 
@@ -750,9 +940,11 @@ def download_inspection_report(inspection_id: str, user: User):
     try:
         with closing(connect()) as con:
             path = inspection_report(con, STORAGE, inspection_id)
+            code = con.execute("SELECT p.code FROM products p JOIN inspections i ON i.product_id=p.id WHERE i.id=?", (inspection_id,)).fetchone()["code"]
     except KeyError as exc:
         raise HTTPException(404, "Inspection not found") from exc
-    return FileResponse(path, media_type="application/pdf", filename=f"leo-inspection-{inspection_id[:8]}.pdf")
+    safe_code = "".join(char for char in code if char.isascii() and (char.isalnum() or char in "-_"))[:50]
+    return FileResponse(path, media_type="application/pdf", filename=f"leo-piece-{safe_code or inspection_id[:8]}-{inspection_id[:8]}.pdf")
 
 
 @app.get("/api/v1/reports/lots/{lot_id}.pdf")
@@ -791,9 +983,11 @@ def update_defect(inspection_id: str, defect_id: str, body: DefectUpdate, user: 
     if body.status not in {"confirmed", "corrected", "false_positive"}:
         raise HTTPException(422, "Status must be confirmed, corrected or false_positive")
     with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT * FROM defects WHERE id=? AND inspection_id=?", (defect_id, inspection_id)).fetchone()
         if not row:
             raise HTTPException(404, "Defect annotation not found")
+        ensure_unsorted_inspection(con, inspection_id)
         con.execute("UPDATE defects SET label=?,status=?,notes=?,updated_at=? WHERE id=?", (body.label, body.status, body.notes, now(), defect_id))
         audit(con, user["id"], "inspection.defect_updated", inspection_id, {"defect_id": defect_id, **body.model_dump()})
         con.commit()
@@ -809,9 +1003,19 @@ def decide(inspection_id: str, body: DecisionInput, user: User):
     if not body.notes.strip():
         raise HTTPException(422, "A decision reason is required")
     with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
         inspection = con.execute("SELECT * FROM inspections WHERE id=?", (inspection_id,)).fetchone()
         if not inspection:
             raise HTTPException(404, "Inspection not found")
+        line = con.execute("SELECT 1 FROM line_pieces WHERE product_id=?", (inspection["product_id"],)).fetchone()
+        if line:
+            piece = line_piece(con, inspection["product_id"])
+            if piece["sorted_at"] or piece["inspection"]["id"] != inspection_id:
+                raise HTTPException(409, "Decisions can only be changed on the active piece's latest inspection")
+            if inspection["state"] in ACTIVE_INSPECTION_STATES and body.outcome != "HOLD":
+                raise HTTPException(409, "While analysis is running, only HOLD can be recorded")
+            if json.loads(inspection["ai_result"] or "{}").get("lifecycle") == "submitting":
+                raise HTTPException(409, "Wait for the photo submission to finish before reviewing")
         if inspection["state"] != "completed" and body.outcome in {"PASS", "GRADE"}:
             raise HTTPException(409, "Only completed inspections can receive PASS or GRADE")
         if body.outcome in {"PASS", "GRADE"}:
@@ -850,11 +1054,16 @@ def evaluate_export_gate(con: sqlite3.Connection, lot_id: str) -> dict:
         if not inspection:
             blockers.append(f"Product {p['code']} has no completed inspection")
             continue
-        if inspection["state"] != "completed":
-            blockers.append(f"Product {p['code']} latest inspection is {inspection['state']}; complete or re-inspect it")
+        line = con.execute("SELECT destination,decision_id FROM line_pieces WHERE product_id=?", (p["id"],)).fetchone()
+        decision = con.execute("SELECT id,outcome FROM decisions WHERE inspection_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", (inspection["id"],)).fetchone()
+        if line and (not decision or not line["destination"] or line["decision_id"] != decision["id"]):
+            blockers.append(f"Piece {p['code']} needs physical tray confirmation for its latest decision")
         if inspection["execution_mode"] == "mock" or lot["is_mock"]:
             blockers.append(f"Product {p['code']} has a development mock record; real dispatch is blocked")
-        decision = con.execute("SELECT outcome FROM decisions WHERE inspection_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", (inspection["id"],)).fetchone()
+        if line and decision and inspection["state"] == "completed" and line["destination"] == "REJECT" and line["decision_id"] == decision["id"] and decision["outcome"] == "REJECT":
+            continue
+        if inspection["state"] != "completed":
+            blockers.append(f"Product {p['code']} latest inspection is {inspection['state']}; complete or re-inspect it")
         if not decision or decision["outcome"] not in {"PASS", "GRADE"}:
             why = decision["outcome"] if decision else "no human decision"
             blockers.append(f"Product {p['code']} requires a human PASS or GRADE decision (current: {why})")
@@ -904,6 +1113,7 @@ def authorize_dispatch(lot_id: str, body: DispatchInput, user: User):
     if user["role"] != "owner":
         raise HTTPException(403, "Only an authorized owner can approve dispatch")
     with closing(connect()) as con:
+        con.execute("BEGIN IMMEDIATE")
         gate_result = evaluate_export_gate(con, lot_id)
         if not gate_result["ready"]:
             raise HTTPException(409, {"message": "Export Ready Gate is blocked", "blockers": gate_result["blockers"]})

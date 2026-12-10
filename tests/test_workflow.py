@@ -6,6 +6,7 @@ from datetime import timedelta, timezone
 
 from PIL import Image
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 import pytest
 
 from backend.app import main
@@ -30,6 +31,70 @@ def image_bytes(color=(80, 110, 70)):
     stream = io.BytesIO()
     image.save(stream, format="PNG")
     return stream.getvalue()
+
+
+def test_line_tag_inspect_sort_and_find_reports(tmp_path, monkeypatch):
+    user, _, _, token = setup_local(tmp_path, monkeypatch)
+    lot = main.create_lot(main.LotInput(
+        code="LINE-TEST", product_type="Leather", buyer="Line buyer", expected_quantity=2,
+    ), user)
+    main.put_buyer_requirements(main.BuyerRequirementsInput(buyer="Line buyer", profile="leather"), user)
+
+    def engine_result(self, *args):
+        return {
+            "contract_version": "1.0.0", "inspection_id": str(uuid.uuid4()), "status": "completed",
+            "recommendation": "review", "coverage": {"complete": True}, "image_quality": {"acceptable": True},
+            "defects": [{"defect_id": "scratch", "label": "Scratch",
+                         "bounding_box": {"x": .2, "y": .2, "width": .1, "height": .1}}],
+            "human_approval_required": True,
+        }
+
+    monkeypatch.setattr(main.AIEngineClient, "inspect_image", engine_result)
+    monkeypatch.setattr(main.AIEngineClient, "get_json", lambda *_: {})
+    with TestClient(main.app, headers={"Authorization": f"Bearer {token}"}) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/static/line.js").status_code == 200
+        assert client.get("/line.js").status_code == 404
+        for outcome, destination in [("REJECT", "REJECT"), ("PASS", "ACCEPTED")]:
+            intake = client.post("/api/v1/line/pieces", json={"lot_id": lot["id"]})
+            assert intake.status_code == 201, intake.text
+            piece = intake.json()
+            route = f"/api/v1/line/pieces/{piece['product_id']}"
+            inspect_path = f"/api/v1/products/{piece['product_id']}/inspections"
+            assert client.get("/api/v1/line/active").json()["piece_code"] == piece["piece_code"]
+            assert client.post("/api/v1/line/pieces", json={"lot_id": lot["id"]}).status_code == 409
+            assert client.post(route + "/tag", json={"tag": "LS-WRONG"}).status_code == 409
+            assert client.post(inspect_path, files={"image": ("piece.png", image_bytes(), "image/png")}).status_code == 409
+            assert client.post(route + "/tag", json={"tag": piece["piece_code"]}).status_code == 200
+            photo = image_bytes()
+            observed = client.post(inspect_path, files={"image": ("piece.png", photo, "image/png")})
+            assert observed.status_code == 200, observed.text
+            record = observed.json()
+            assert record["product_code"] == piece["piece_code"]
+            assert record["decision"] is None and record["defects"][0]["label"] == "Scratch"
+            assert client.get(record["captures"][0]["image_url"]).content == photo
+            inspection_path = f"/api/v1/inspections/{record['id']}"
+            decision = client.post(inspection_path + "/decisions", json={"outcome": outcome, "notes": "Panel reviewed"}).json()
+            invalid = {"tag": "LS-WRONG", "decision_id": decision["id"], "destination": destination}
+            assert client.post(route + "/sort", json=invalid).status_code == 409
+            confirmed = {**invalid, "tag": piece["piece_code"]}
+            assert client.post(route + "/sort", json={**confirmed, "decision_id": "older-decision"}).status_code == 409
+            assert client.post(route + "/sort", json={**confirmed, "destination": "HOLD"}).status_code == 409
+            gate_path = f"/api/v1/lots/{lot['id']}/export-gate"
+            assert not client.get(gate_path).json()["ready"]
+            routed = client.post(route + "/sort", json=confirmed)
+            assert routed.json()["destination"] == destination
+            assert client.post(route + "/sort", json=confirmed).json()["sorted_at"] == routed.json()["sorted_at"]
+            assert client.get("/api/v1/line/active").json() is None
+            assert client.post(inspection_path + "/decisions", json={"outcome": "HOLD", "notes": "Late edit"}).status_code == 409
+            assert client.post(inspect_path, files={"image": ("piece.png", photo, "image/png")}).status_code == 409
+            found = client.get("/api/v1/line/pieces", params={"q": piece["piece_code"]}).json()
+            assert len(found) == 1 and found[0]["destination"] == destination
+            report = client.get(f"/api/v1/reports/inspections/{record['id']}.pdf")
+            assert report.content.startswith(b"%PDF-")
+            assert piece["piece_code"] in report.headers["content-disposition"]
+        assert client.get(gate_path).json()["ready"] is True
+        assert client.get(gate_path).json()["accepted_quantity"] == 1
 
 
 class MemoryUpload:

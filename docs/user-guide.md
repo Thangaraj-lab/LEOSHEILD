@@ -6,6 +6,17 @@ From the workspace root run `scripts/start_backend.ps1`. On first launch it prom
 
 ## Inspection
 
+### Production line
+
+1. Create or open a lot in **Production lots**. Select **Open production line**, choose the lot, then **Generate piece ID** for the item on the station. Only one unsorted line piece can be open on this installation. Reloading resumes that piece.
+2. Print the Code 39 label or copy its full ID onto a tag. Attach the tag to the piece or its dedicated carrier. Scan into the ID field with a keyboard scanner, or type the ID from the physical tag. The tag must match before capture.
+3. Open the local camera in the capture studio or choose the matching inspection photo. Frame the whole tagged piece and select **Save & analyze**. The original image is stored before the Laptop 1 request. Laptop 1 camera triggering remains subject to the agreed API.
+4. Review the photo, coverage and available defect markers. Record Pass, Grade, Hold or Reject with a reason. If the engine is unavailable you can put the piece on Hold and continue intake. Supplemental photos are available for local review.
+5. Put the same tagged piece into the tray named on screen. Verify the ID from the piece in that tray and confirm the movement. Sign in to a station with access to the same local application to continue an interrupted session. The application records the operator's confirmation of movement.
+6. Use **Piece records** to find the exact ID or lot, open the stored photos and download the piece PDF. Older attempts are available from the inspection selector when present.
+
+### Existing product records
+
 1. Create a lot and select its industry profile, expected quantity, buyer, supplier and machine/drum if known.
 2. Register each physical product.
 3. Open Inspection Workspace and select a product. Profile defaults from the lot; the API rejects mismatched profiles.

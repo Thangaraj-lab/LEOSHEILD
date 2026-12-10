@@ -73,7 +73,11 @@ def inspection_report(con: sqlite3.Connection, storage: Path, inspection_id: str
     if not row:
         raise KeyError(inspection_id)
     result = json.loads(row["ai_result"] or "null")
-    decision = con.execute("SELECT d.*,u.username FROM decisions d JOIN users u ON u.id=d.user_id WHERE d.inspection_id=? ORDER BY d.created_at DESC LIMIT 1", (inspection_id,)).fetchone()
+    decision = con.execute("SELECT d.*,u.username FROM decisions d JOIN users u ON u.id=d.user_id WHERE d.inspection_id=? ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1", (inspection_id,)).fetchone()
+    route = con.execute("""
+        SELECT lp.tagged_at,lp.sorted_at,lp.destination,lp.decision_id,u.username
+        FROM line_pieces lp LEFT JOIN users u ON u.id=lp.sorted_by WHERE lp.product_id=?
+    """, (row["product_id"],)).fetchone()
     defects = con.execute("SELECT * FROM defects WHERE inspection_id=? ORDER BY created_at", (inspection_id,)).fetchall()
     captures = con.execute("SELECT * FROM captures WHERE inspection_id=? ORDER BY sequence", (inspection_id,)).fetchall()
     lines = [
@@ -87,10 +91,22 @@ def inspection_report(con: sqlite3.Connection, storage: Path, inspection_id: str
         f"Coverage: {json.dumps(result.get('coverage','unreported')) if isinstance(result,dict) else 'unreported'}",
         f"Capture quality: {json.dumps(result.get('image_quality','unreported')) if isinstance(result,dict) else 'unreported'}",
         f"Inspection created: {row['created_at']}", f"Report generated: {__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}",
-        f"AI-result JSON retained in local database; original image SHA-256: {row['image_sha256'] or 'unavailable'}", "Recorded defects:",
+        f"AI-result JSON retained in local database; original image SHA-256: {row['image_sha256'] or 'unavailable'}",
     ]
+    if route:
+        lines.append(f"Physical tag verified UTC: {route['tagged_at'] or 'pending'}")
+        if decision and route["decision_id"] == decision["id"]:
+            lines.append(f"Tray: {route['destination']}; confirmed by {route['username']} at {route['sorted_at']} UTC")
+        else:
+            lines.append("No tray confirmation for this inspection attempt.")
+    lines.append("Recorded defects:")
     lines += [f"- {d['label']} [{d['status']}] at normalized ({d['x']},{d['y']},{d['width']},{d['height']}) — {d['notes']}" for d in defects] or ["- No defect annotations recorded."]
-    pages = [_text_page("Individual inspection report", f"Product {row['product_code']} · generated from this device", lines)]
+    wrapped = [part for line in lines for part in (textwrap.wrap(str(line), width=88) or [""])]
+    lines_per_page = 40
+    pages = [
+        _text_page("Individual inspection report", f"Piece {row['product_code']} · page {index // lines_per_page + 1}", wrapped[index:index + lines_per_page])
+        for index in range(0, len(wrapped), lines_per_page)
+    ]
     for capture in captures:
         folder = "images" if capture["source"] in {"operator_upload", "legacy_upload"} else "evidence"
         pages.append(_capture_page(capture, storage / folder / capture["filename"]))

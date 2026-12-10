@@ -1,7 +1,7 @@
 const API = '/api/v1';
 const PROFILE = {Leather: 'leather', Footwear: 'footwear', 'Auto component': 'auto_component'};
 const LIGHTS = ['normal', 'top', 'left', 'right', 'front', 'back', 'unknown'];
-const state = {token: localStorage.getItem('leo_token') || '', user: null, view: 'overview', lot: null, inspection: null, engine: null, chosenCapture: null, previewUrl: null, evidenceUrl: null, zoom: 1, pan: {x: 0, y: 0}, pollToken: 0};
+const state = {token: localStorage.getItem('leo_token') || '', user: null, view: 'line', lot: null, inspection: null, engine: null, chosenCapture: null, previewUrl: null, evidenceUrl: null, zoom: 1, pan: {x: 0, y: 0}, pollToken: 0};
 const $ = (selector, root = document) => root.querySelector(selector);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 
@@ -35,12 +35,13 @@ async function start() {
     $('#user-name').textContent = state.user.username;
     try { const station = await api('/settings/station'); $('#station-name').textContent = station.name || 'Local factory'; } catch { /* Station settings remain optional during login. */ }
     $('#logout').classList.remove('hidden'); $('#login-view').classList.add('hidden'); $('#content').classList.remove('hidden');
-    await refreshEngine(); await render();
+    void refreshEngine();
   } catch {
-    state.token = ''; localStorage.removeItem('leo_token'); showLogin();
+    state.token = ''; localStorage.removeItem('leo_token'); return showLogin();
   }
+  try { await render(); } catch (error) { toast(error.message, true); }
 }
-function showLogin() { stopCamera(); $('#login-view').classList.remove('hidden'); $('#content').classList.add('hidden'); $('#logout').classList.add('hidden'); }
+function showLogin() { stopCamera(); clearStudioImage(); document.body.classList.add('signed-out'); $('#login-view').classList.remove('hidden'); $('#content').classList.add('hidden'); $('#logout').classList.add('hidden'); }
 
 async function refreshEngine() {
   try {
@@ -55,11 +56,13 @@ async function refreshEngine() {
 
 async function render() {
   stopCamera();
-  const sections = {overview:'OVERVIEW', inspection:'INSPECTION WORKSPACE', lots:'LOTS & PRODUCTS', gate:'EXPORT READY GATE', insights:'QUALITY INSIGHTS', settings:'STATION SETTINGS'};
-  $('#section-name').textContent = sections[state.view] || 'OVERVIEW';
+  clearStudioImage();
+  document.body.classList.remove('signed-out');
+  const sections = {line:'PRODUCTION LINE', records:'PIECE RECORDS', inspection:'INSPECTION DETAIL', lots:'PRODUCTION LOTS', gate:'DISPATCH GATE', insights:'QUALITY INSIGHTS', settings:'STATION SETTINGS'};
+  $('#section-name').textContent = sections[state.view] || 'PRODUCTION LINE';
   document.querySelectorAll('.nav-item').forEach(button => button.classList.toggle('active', button.dataset.view === state.view));
-  const handlers = {overview: overview, inspection: inspectionWorkspace, lots: lotsPage, gate: gatePage, insights: insightsPage, settings: settingsPage};
-  return (handlers[state.view] || overview)();
+  const handlers = {line: linePage, records: pieceRecordsPage, inspection: inspectionWorkspace, lots: lotsPage, gate: gatePage, insights: insightsPage, settings: settingsPage};
+  return (handlers[state.view] || linePage)();
 }
 
 async function overview() {
@@ -75,10 +78,10 @@ function empty(title, note = '') { return `<div class="empty"><div class="empty-
 
 async function lotsPage() {
   const lots = await api('/lots');
-  $('#content').innerHTML = header('Lots & products', 'Register physical products and track the latest human disposition.', '<button class="primary" data-action="new-lot">＋ Create lot</button>') + (lots.length ? lotTable(lots) : `<div class="panel">${empty('No lots recorded.', 'Create the first production lot.')}</div>`);
+  $('#content').innerHTML = header('Lots & products', 'Create production lots and open the line to tag and inspect their pieces.', '<button class="primary" data-action="new-lot">＋ Create lot</button>') + (lots.length ? lotTable(lots) : `<div class="panel">${empty('No lots recorded.', 'Create the first production lot.')}</div>`);
 }
 function lotForm() {
-  $('#content').innerHTML = header('Create production lot', 'Add the batch information used to organize inspection evidence.') + panel('Lot details', `<form id="lot-form"><div class="form-grid"><label class="field">Lot identifier<input name="code" required maxlength="80" placeholder="AMB-26-001"></label><label class="field">Industry profile<select name="product_type"><option>Leather</option><option>Footwear</option><option>Auto component</option></select></label><label class="field">Buyer<input name="buyer" maxlength="120" placeholder="Required for export readiness"></label><label class="field">Expected quantity<input name="expected_quantity" type="number" min="1" max="100000" required value="1"></label><label class="field">Supplier (optional)<input name="supplier" maxlength="120"></label><label class="field">Machine or drum (optional)<input name="machine" maxlength="120"></label></div><button class="primary">Save lot <span>→</span></button><button class="quiet" type="button" data-action="lots">Cancel</button></form>`);
+  $('#content').innerHTML = header('Create production lot', 'Add the batch information used to organize inspection evidence.') + panel('Lot details', `<form id="lot-form"><div class="form-grid"><label class="field">Lot identifier<input name="code" required maxlength="80" placeholder="AMB-26-001"></label><label class="field">Industry profile<select name="product_type"><option>Leather</option><option>Footwear</option><option>Auto component</option></select></label><label class="field">Buyer<input name="buyer" maxlength="120" placeholder="Required for export readiness"></label><label class="field">Expected quantity<input name="expected_quantity" type="number" min="1" max="100000" required value="1"></label><label class="field">Supplier (optional)<input name="supplier" maxlength="120"></label><label class="field">Machine or drum (optional)<input name="machine" maxlength="120"></label></div><button class="primary">Save lot</button><button class="quiet" type="button" data-action="lots">Cancel</button></form>`);
 }
 
 async function productsFor(lotId) { return api(`/lots/${lotId}/products`); }
@@ -86,9 +89,9 @@ async function lotDetails(id) {
   const lot = (await api('/lots')).find(row => row.id === id); if (!lot) return toast('Lot not found', true); state.lot = lot;
   const [products, gate, stats] = await Promise.all([productsFor(id), api(`/lots/${id}/export-gate`), api(`/lots/${id}/summary`)]);
   const decision = p => p.inspection?.decision ? esc(p.inspection.decision.outcome) : 'Pending';
-  $('#content').innerHTML = header(esc(lot.code), `${esc(lot.product_type)} · ${esc(lot.buyer || 'No buyer configured')} · ${lot.product_count}/${lot.expected_quantity} products`, `<button class="secondary" data-action="add-product">＋ Register product</button>`) +
+  $('#content').innerHTML = header(esc(lot.code), `${esc(lot.product_type)} · ${esc(lot.buyer || 'No buyer configured')} · ${lot.product_count}/${lot.expected_quantity} products`, `<button class="primary" data-line-lot="${id}">Open production line</button>`) +
     `<div class="metrics small-metrics">${[['Accepted',stats.accepted_quantity],['Rejected',stats.rejected_quantity],['Held',stats.held_quantity],['Pending',stats.pending_quantity]].map(x=>`<div class="metric"><div class="metric-label">${x[0]}</div><div class="metric-value">${x[1]}</div></div>`).join('')}</div>`+
-    `<div class="two-col">${panel('Physical products', products.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Product ID</th><th>Latest inspection</th><th>Decision</th><th></th></tr></thead><tbody>${products.map(p=>`<tr><td><b>${esc(p.code)}</b></td><td>${p.inspection ? badge(p.inspection.state, p.inspection.state==='completed'?'green':'amber') : 'No inspection'}</td><td>${decision(p)}</td><td>${p.inspection ? `<button class="quiet" data-open-inspection="${p.inspection.id}">View evidence</button>` : ""}<button class="quiet" data-product="${p.id}">${p.inspection ? "Reinspect" : "Inspect"}</button></td></tr>`).join('')}</tbody></table></div>` : empty('No products registered.') , `${stats.inspections_count} inspection attempts; reinspections do not add physical units`)}${panel('Export Ready Gate', `<div class="gate-summary ${gate.ready?'gate-ready':'gate-blocked'}">${gate.ready?'READY FOR AUTHORIZATION':'BLOCKED'}</div><div class="gate-list">${gate.blockers.length?gate.blockers.map(x=>`<div class="gate-item">${esc(x)}</div>`).join(''):empty('All configured checks pass.')}</div><div class="detail-line">${esc(gate.scope_note)}</div>`, 'Current verified state')}</div>`+
+    `<div class="two-col">${panel('Physical products', products.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Product ID</th><th>Latest inspection</th><th>Decision</th><th></th></tr></thead><tbody>${products.map(p=>`<tr><td><b>${esc(p.code)}</b></td><td>${p.inspection ? badge(p.inspection.state, p.inspection.state==='completed'?'green':'amber') : 'No inspection'}</td><td>${decision(p)}</td><td>${p.line_code ? `<button class="quiet" data-lot-piece="${p.id}">View piece</button>` : `${p.inspection ? `<button class="quiet" data-open-inspection="${p.inspection.id}">View evidence</button>` : ""}<button class="quiet" data-product="${p.id}">${p.inspection ? "Reinspect" : "Inspect"}</button>`}</td></tr>`).join('')}</tbody></table></div>` : empty('No products registered.') , `${stats.inspections_count} inspection attempts; reinspections do not add physical units`)}${panel('Export Ready Gate', `<div class="gate-summary ${gate.ready?'gate-ready':'gate-blocked'}">${gate.ready?'READY FOR AUTHORIZATION':'BLOCKED'}</div><div class="gate-list">${gate.blockers.length?gate.blockers.map(x=>`<div class="gate-item">${esc(x)}</div>`).join(''):empty('All configured checks pass.')}</div><div class="detail-line">${esc(gate.scope_note)}</div>`, 'Current verified state')}</div>`+
     `<div class="panel actions-row"><button class="secondary" data-report-lot="${id}">Download lot quality report PDF</button></div>`;
 }
 async function addProduct() {
@@ -223,12 +226,27 @@ async function loadAuthenticatedBlob(path) {
 
 document.addEventListener('click', async event => {
   const nav=event.target.closest('[data-view]');
-  if(nav){state.view=nav.dataset.view;try{await render()}catch(e){toast(e.message,true)}return;}
+  if(nav&&state.token){state.view=nav.dataset.view;try{await render()}catch(e){toast(e.message,true)}return;}
+  const lotPiece = event.target.closest('[data-lot-piece]');
+  if (lotPiece) {
+    state.view = 'records';
+    $('#section-name').textContent = 'PIECE RECORDS';
+    document.querySelectorAll('.nav-item').forEach(button => button.classList.toggle('active', button.dataset.view === 'records'));
+    return showLinePiece(lotPiece.dataset.lotPiece).catch(error => toast(error.message, true));
+  }
+  const lineLot = event.target.closest('[data-line-lot]');
+  if (lineLot) {
+    setLineLot(lineLot.dataset.lineLot);
+    state.view = 'line';
+    return render().catch(error => toast(error.message, true));
+  }
   const zoom=event.target.closest('[data-zoom]');if(zoom){setZoom(zoom.dataset.zoom);return;}
   const lot=event.target.closest('[data-lot]');if(lot){state.view='lots';try{stopCamera();await lotDetails(lot.dataset.lot)}catch(e){toast(e.message,true)}return;}
   const review = event.target.closest('[data-open-inspection]');
   if (review) {
     state.view = 'inspection';
+    $('#section-name').textContent = 'INSPECTION DETAIL';
+    document.querySelectorAll('.nav-item').forEach(button => button.classList.remove('active'));
     return showInspection(review.dataset.openInspection).catch(error => toast(error.message, true));
   }
   const product=event.target.closest('[data-product]');if(product){state.view='inspection';try{await inspectionWorkspace();const select=$('#inspection-form [name=product_id]');select.value=product.dataset.product;select.dispatchEvent(new Event('change'));}catch(e){toast(e.message,true)}return;}
@@ -245,7 +263,13 @@ document.addEventListener('submit',async event=>{
   event.preventDefault();const form=event.target;
   try{
     if(form.id==='login-form'){const fd=new FormData(form);const data=await api('/auth/login',{method:'POST',body:JSON.stringify({username:fd.get('username'),password:fd.get('password')})});state.token=data.token;localStorage.setItem('leo_token',state.token);return start();}
-    if(form.id==='lot-form'){const fd=new FormData(form);const data=await api('/lots',{method:'POST',body:JSON.stringify(Object.fromEntries(fd))});state.lot=data;state.view='lots';toast('Lot created.');return lotDetails(data.id);}
+    if (form.id === 'lot-form') {
+      const data = await api('/lots', lineJson('POST', Object.fromEntries(new FormData(form))));
+      setLineLot(data.id);
+      state.view = 'line';
+      toast('Production lot created.');
+      return await render();
+    }
     if(form.id==='product-form'){const fd=new FormData(form);await api(`/lots/${state.lot.id}/products`,{method:'POST',body:JSON.stringify({code:fd.get('code')})});toast('Product registered.');return lotDetails(state.lot.id);}
     if(form.id==='inspection-form'){const button=$('#submit-inspection');const file=fdFile(form);if(!file)throw new Error('Choose an image first.');stopCamera();button.disabled=true;button.textContent='Submitting to Laptop 1…';const fd=new FormData(form);const key=crypto.randomUUID();const data=await api(`/products/${fd.get('product_id')}/inspections`,{method:'POST',headers:{'Idempotency-Key':key},body:(()=>{const body=new FormData();body.append('image',file);body.append('industry_profile',fd.get('industry_profile'));body.append('lighting_mode',fd.get('lighting_mode'));return body})()});state.view='inspection';toast(data.state==='completed'?'Engine result received. Human verification is still required.':`Inspection state: ${data.state}`);return showInspection(data.id);}
     if(form.id==='evidence-form'){const fd=new FormData(form),file=fd.get('image');if(!file?.size)throw new Error('Choose an additional image.');const body=new FormData();body.append('image',file);body.append('lighting_mode',fd.get('lighting_mode'));stopCamera();const saved=await api(`/inspections/${state.inspection.id}/evidence`,{method:'POST',body});toast('Additional evidence saved locally. It was not submitted to Laptop 1.');return showInspection(state.inspection.id, saved.id);}
